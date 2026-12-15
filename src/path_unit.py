@@ -1,4 +1,4 @@
-# encoding= utf-8
+# encoding: utf-8
 # ------------------------------------------------------------------
 # Author:zhulijun
 # Created:2021-09-09
@@ -8,5 +8,5 @@ import os
 
 
 def path_create(path):
-    if not os.path.exists(path):
-        os.mkdir(path)
+    """递归创建目录，目录已存在时不报错。"""
+    os.makedirs(path, exist_ok=True)
