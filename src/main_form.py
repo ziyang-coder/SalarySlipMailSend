@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import traceback
+from dataclasses import replace
 import tkinter as tk
 from tkinter import messagebox
 from tkinter.filedialog import askopenfilename
@@ -24,7 +25,7 @@ from log_unit import get_current_time, mask_email
 from sendmail import MailConfigError, load_settings
 from workspace import get_config_filename, get_log_path, init_file
 
-APP_VERSION = 'V3.2.2'
+APP_VERSION = 'V3.3.0'
 MAX_PREVIEW_ROWS = 500
 MAX_UI_LOG_LINES = 1000
 POLL_INTERVAL_MS = 50
@@ -53,6 +54,7 @@ class WindowsMain(tk.Tk):
         self._result_counts = {}
         self._batch_total = 0
         self._poll_after_id = None
+        self._is_test_batch = False
         self.init_form()
         self.load_default_config()
         self.protocol('WM_DELETE_WINDOW', self._on_close)
@@ -71,6 +73,7 @@ class WindowsMain(tk.Tk):
         menu_main = tk.Menu(self)
         menu_file = tk.Menu(menu_main, tearoff=False)
         menu_file.add_command(label='选择工资表', command=self.choose_excel)
+        menu_file.add_command(label='测试发送（仅 1 封至测试邮箱）', command=self.send_test_mail)
         menu_file.add_separator()
         menu_file.add_command(label='打开配置文件', command=self.open_config_file)
         menu_file.add_command(label='打开日志目录', command=self.open_log_directory)
@@ -89,7 +92,11 @@ class WindowsMain(tk.Tk):
         label_excel.place(x=20, y=20, width=90, height=30)
 
         self.entry_excel = tk.Entry(self, width=80)
-        self.entry_excel.place(x=130, y=20, width=460, height=30)
+        self.entry_excel.place(x=130, y=20, width=360, height=30)
+
+        self.test_button = tk.Button(self, text="测试发送", width=10,
+                                     command=self.send_test_mail)
+        self.test_button.place(x=500, y=20, width=90, height=30)
 
         self.choose_button = tk.Button(self, text="...", width=10,
                                        command=self.choose_excel)
@@ -293,6 +300,7 @@ class WindowsMain(tk.Tk):
                 return
             self._cancel_poll()
             self._sending = False
+            self._is_test_batch = False
             self._worker = None
             self.send_button.config(state=tk.NORMAL, text='发送工资条')
             self._notify_send_issue(
@@ -310,45 +318,58 @@ class WindowsMain(tk.Tk):
             'info',
         )
 
+    def _load_send_inputs(self, action_prefix):
+        file_path = self.entry_excel.get().strip()
+        if not file_path:
+            self._notify_send_issue(
+                action_prefix + "：尚未选择工资表",
+                "尚未选择工资表。\n请点击工资表输入框右侧的“...”按钮选择 Excel 文件，"
+                "或手动输入文件的完整路径。",
+                'error',
+            )
+            return None
+        if not os.path.isfile(file_path):
+            self._notify_send_issue(
+                action_prefix + "：工资表文件不存在",
+                f"找不到工资表文件：\n{file_path}\n\n"
+                "请点击“...”重新选择；工资表最后一列必须为邮箱地址，B 列为员工姓名。",
+                'error',
+            )
+            return None
+        try:
+            entries = load_payroll(file_path)
+        except PayrollError as exc:
+            self._notify_send_issue(action_prefix + "：工资表读取失败",
+                                    f"{exc}\n\n未发送任何邮件。", 'error')
+            return None
+        try:
+            settings = load_settings()
+        except MailConfigError as exc:
+            self._notify_send_issue(action_prefix + "：邮件配置有误",
+                                    f"{exc}\n\n未发送任何邮件。", 'error')
+            return None
+        return entries, settings
+
     def send_salary_mail(self):
         try:
             self._send_salary_mail()
         except Exception as exc:
             self._report_unexpected_error("点击“发送工资条”", exc, traceback.format_exc())
 
+    def send_test_mail(self):
+        try:
+            self._send_test_mail()
+        except Exception as exc:
+            self._report_unexpected_error("点击“测试发送”", exc, traceback.format_exc())
+
     def _send_salary_mail(self):
         if self._sending:
             self._explain_sending_in_progress()
             return
-        file_path = self.entry_excel.get().strip()
-        if not file_path:
-            self._notify_send_issue(
-                "无法发送：尚未选择工资表",
-                "尚未选择工资表。\n请点击工资表输入框右侧的“...”按钮选择 Excel 文件，"
-                "或手动输入文件的完整路径。",
-                'error',
-            )
+        loaded = self._load_send_inputs("无法发送")
+        if loaded is None:
             return
-        if not os.path.isfile(file_path):
-            self._notify_send_issue(
-                "无法发送：工资表文件不存在",
-                f"找不到工资表文件：\n{file_path}\n\n"
-                "请点击“...”重新选择；工资表最后一列必须为邮箱地址，B 列为员工姓名。",
-                'error',
-            )
-            return
-        try:
-            entries = load_payroll(file_path)
-        except PayrollError as exc:
-            self._notify_send_issue("无法发送：工资表读取失败",
-                                    f"{exc}\n\n未发送任何邮件。", 'error')
-            return
-        try:
-            settings = load_settings()
-        except MailConfigError as exc:
-            self._notify_send_issue("无法发送：邮件配置有误",
-                                    f"{exc}\n\n未发送任何邮件。", 'error')
-            return
+        entries, settings = loaded
 
         valid = [entry for entry in entries if not entry.error]
         invalid = [entry for entry in entries if entry.error]
@@ -364,6 +385,9 @@ class WindowsMain(tk.Tk):
             f"即将通过 {settings.sender} 向 {len(valid)} 位收件人逐人发送工资条。",
             "邮件主题前缀：" + (subject_head or '（空）'),
         ]
+        tls_description = getattr(settings, 'tls_description', '')
+        if tls_description:
+            confirm_lines.append("连接方式：" + tls_description)
         if invalid:
             confirm_lines.append(f"另有 {len(invalid)} 行因邮箱为空或格式无效会被跳过。")
         confirm_lines.append("邮件发出后无法撤回，是否继续？")
@@ -372,17 +396,79 @@ class WindowsMain(tk.Tk):
                 parent=self, icon='warning', default='no'):
             self._append_log("已取消发送：未发送任何邮件")
             return
+        self._start_send_batch(entries, subject_head, sign1, sign2, settings,
+                               skipped_count=len(invalid), test_mode=False)
 
+    def _send_test_mail(self):
+        if self._sending:
+            self._explain_sending_in_progress()
+            return
+        loaded = self._load_send_inputs("无法测试发送")
+        if loaded is None:
+            return
+        entries, settings = loaded
+        valid = [entry for entry in entries if not entry.error]
+        if not valid:
+            self._notify_send_issue(
+                '无法测试发送',
+                '工资表中没有有效的收件人，无法取得可用于测试的工资数据，未发送任何邮件。',
+                'warning',
+            )
+            return
+
+        test_recipient = (getattr(settings, 'test_recipient', '') or '').strip()
+        if not test_recipient:
+            self._notify_send_issue(
+                '无法测试发送：未配置测试收件人',
+                '配置项 test_recipient 为空。请在配置文件中设置测试收件人，'
+                '例如 zhulj@pde.com.cn。\n\n未发送任何邮件。',
+                'error',
+            )
+            return
+
+        sample = valid[0]
+        test_entry = replace(sample, recipient=test_recipient)
+        subject_head = "【测试】" + self.mailsubject_entry.get()
+        sign1 = self.entry_mailsign1.get()
+        sign2 = self.entry_mailsign2.get()
+        confirm_lines = [
+            f"测试发送只会发送 1 封邮件到：{test_recipient}",
+            f"工资数据取自工资表第 {sample.row_number} 行（{sample.name or '无姓名'}）。"
+            "不会发送给工资表中的任何其他收件人。",
+            "邮件主题前缀：" + (subject_head or '（空）'),
+        ]
+        tls_description = getattr(settings, 'tls_description', '')
+        if tls_description:
+            confirm_lines.append("连接方式：" + tls_description)
+        confirm_lines.append("是否继续？")
+        if not messagebox.askyesno(
+                '确认测试发送', "\n\n".join(confirm_lines),
+                parent=self, icon='warning', default='no'):
+            self._append_log("已取消测试发送：未发送任何邮件")
+            return
+        self._start_send_batch((test_entry,), subject_head, sign1, sign2, settings,
+                               skipped_count=0, test_mode=True)
+
+    def _start_send_batch(self, entries, subject_head, sign1, sign2, settings,
+                          skipped_count=0, test_mode=False):
         self._sending = True
-        self._batch_total = len(valid)
+        self._is_test_batch = test_mode
+        self._batch_total = sum(1 for entry in entries if not entry.error)
         self._result_counts = {STATUS_SUCCESS: 0, STATUS_FAILED: 0,
                                STATUS_SKIPPED: 0, 'uncertain': 0}
         try:
             # 保持按钮可点击，发送中再次点击会弹窗说明当前进度，而不是毫无反应。
             self.send_button.config(state=tk.NORMAL, text='发送中...')
             self.log_data_text.delete(1.0, tk.END)
-            self._append_log(f"开始发送：{len(valid)} 封，跳过 {len(invalid)} 行")
-            self._set_send_status(f"正在发送：已处理 0/{len(valid)} 封（成功 0，失败 0，跳过 0）")
+            if test_mode:
+                self._append_log(
+                    f"开始测试发送：仅 1 封，收件人 <{mask_email(entries[0].recipient)}>"
+                )
+            else:
+                self._append_log(f"开始发送：{self._batch_total} 封，跳过 {skipped_count} 行")
+            self._set_send_status(
+                f"正在发送：已处理 0/{self._batch_total} 封（成功 0，失败 0，跳过 0）"
+            )
             self._outbox = queue.Queue()
             self._worker = threading.Thread(
                 target=self._send_worker,
@@ -393,6 +479,7 @@ class WindowsMain(tk.Tk):
             self._worker.start()
         except Exception:
             self._sending = False
+            self._is_test_batch = False
             self._worker = None
             self.send_button.config(state=tk.NORMAL, text='发送工资条')
             raise
@@ -481,7 +568,9 @@ class WindowsMain(tk.Tk):
 
     def _finish_sending(self, results, fatal=None):
         self._cancel_poll()
+        test_mode = self._is_test_batch
         self._sending = False
+        self._is_test_batch = False
         self._worker = None
         self.send_button.config(state=tk.NORMAL, text='发送工资条')
         if fatal:
@@ -490,21 +579,22 @@ class WindowsMain(tk.Tk):
             messagebox.showerror("发送异常", fatal, parent=self)
             return
         counts = self._result_counts
-        summary = (f"发送完成：成功 {counts.get(STATUS_SUCCESS, 0)} 封，"
+        prefix = "测试发送" if test_mode else "发送"
+        summary = (f"{prefix}完成：成功 {counts.get(STATUS_SUCCESS, 0)} 封，"
                    f"失败 {counts.get(STATUS_FAILED, 0)} 封，"
                    f"跳过 {counts.get(STATUS_SKIPPED, 0)} 行。")
         if counts.get('uncertain', 0):
             summary += (f"\n其中 {counts['uncertain']} 封发送结果不确定，"
                         "请到发件箱人工核对，不要直接重发。")
         self._append_log(summary)
-        self._set_send_status("发送完成：" + self._sending_progress())
+        self._set_send_status(f"{prefix}完成：" + self._sending_progress())
         if counts.get(STATUS_FAILED, 0) or counts.get(STATUS_SKIPPED, 0):
             messagebox.showwarning(
-                "发送完成", summary + "\n\n逐人明细见“发送结果”区域和当日日志文件。",
+                f"{prefix}完成", summary + "\n\n逐人明细见“发送结果”区域和当日日志文件。",
                 parent=self,
             )
         else:
-            messagebox.showinfo("发送完成", summary, parent=self)
+            messagebox.showinfo(f"{prefix}完成", summary, parent=self)
 
     def _append_log(self, message):
         clean = str(message).replace('\r', ' ').replace('\n', ' ')

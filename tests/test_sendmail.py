@@ -1,11 +1,13 @@
 # encoding: utf-8
 import email
+import hashlib
 import os
 import smtplib
 import ssl
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from email.header import decode_header
 from unittest import mock
 
@@ -39,6 +41,14 @@ class FakeSMTP:
         self.starttls_contexts = []
         self.quit_count = 0
         self.close_count = 0
+        if self.state.get('peer_cert_der') is not None:
+            cert_der = self.state['peer_cert_der']
+
+            class FakeSocket:
+                def getpeercert(self, binary_form=False):
+                    return cert_der if binary_form else {}
+
+            self.sock = FakeSocket()
 
     def ehlo(self):
         self.events.append('ehlo')
@@ -164,6 +174,48 @@ class LoadSettingsTests(unittest.TestCase):
         self.assertIn(self.config_path, message)
         self.assertIn("mail_sender 不是有效的邮箱地址", message)
         self.assertIn("mail_sender_name", message)
+
+    def test_tls_settings_and_test_recipient_are_parsed(self):
+        fingerprint = (':'.join(['AB'] * 32)).upper()
+        write_config(self.config_path, mail_ssl_verify='false',
+                     mail_ssl_fingerprint=fingerprint,
+                     test_recipient='zhulj@pde.com.cn')
+        settings = load_settings(self.config_path)
+        self.assertFalse(settings.ssl_verify)
+        self.assertEqual(settings.ssl_fingerprint, 'ab' * 32)
+        self.assertEqual(settings.test_recipient, 'zhulj@pde.com.cn')
+        self.assertEqual(settings.tls_description, 'TLS 证书指纹固定')
+
+    def test_test_recipient_defaults_to_login_user(self):
+        write_config(self.config_path)
+        settings = load_settings(self.config_path)
+        self.assertEqual(settings.test_recipient, 'user@test.example')
+        self.assertTrue(settings.ssl_verify)
+        self.assertEqual(settings.ssl_fingerprint, '')
+
+    def test_old_company_config_gets_builtin_certificate_pin(self):
+        write_config(self.config_path, mail_host='mail.pde.com.cn')
+        settings = load_settings(self.config_path)
+        self.assertTrue(settings.ssl_verify)
+        self.assertEqual(
+            settings.ssl_fingerprint,
+            '3c34740b205540fb15eeb961dc1416d9184ec8717a0896690b61f206e438df74',
+        )
+        self.assertEqual(settings.tls_description, 'TLS 证书指纹固定')
+
+    def test_invalid_tls_settings_are_rejected(self):
+        for overrides, expected in [
+            ({'mail_ssl_verify': 'maybe'}, 'mail_ssl_verify'),
+            ({'mail_ssl_fingerprint': 'not-a-fingerprint'}, 'mail_ssl_fingerprint'),
+            ({'test_recipient': 'not-an-email'}, 'test_recipient'),
+        ]:
+            with self.subTest(overrides=overrides):
+                if os.path.exists(self.config_path):
+                    os.remove(self.config_path)
+                write_config(self.config_path, **overrides)
+                with self.assertRaises(MailConfigError) as context:
+                    load_settings(self.config_path)
+                self.assertIn(expected, str(context.exception))
 
 
 class MailSenderTests(unittest.TestCase):
@@ -314,6 +366,48 @@ class MailSenderTests(unittest.TestCase):
             sender.close()
         self.assertFalse(context.exception.uncertain)
         self.assertEqual(len(instances[0].sendmail_calls), 1)
+
+    def test_certificate_fingerprint_pin_allows_self_signed_handshake(self):
+        cert_der = b'test certificate der bytes'
+        state = {'peer_cert_der': cert_der}
+        factory, instances = make_factory(state)
+        settings = replace(
+            self.ssl_settings,
+            ssl_verify=True,
+            ssl_fingerprint=hashlib.sha256(cert_der).hexdigest(),
+        )
+        with mock.patch.object(smtplib, 'SMTP_SSL', side_effect=factory):
+            sender = MailSender(settings, sleep=lambda _: None)
+            sender.send('to@example.com', '主题', '<p>正文</p>')
+            sender.close()
+        smtp = instances[0]
+        self.assertEqual(smtp.context.verify_mode, ssl.CERT_NONE)
+        self.assertFalse(smtp.context.check_hostname)
+        self.assertEqual(len(smtp.login_calls), 1)
+        self.assertEqual(len(smtp.sendmail_calls), 1)
+
+    def test_fingerprint_mismatch_aborts_before_login(self):
+        state = {'peer_cert_der': b'actual certificate der'}
+        factory, instances = make_factory(state)
+        settings = replace(self.ssl_settings, ssl_fingerprint='0' * 64)
+        with mock.patch.object(smtplib, 'SMTP_SSL', side_effect=factory):
+            sender = MailSender(settings, connect_attempts=3, sleep=lambda _: None)
+            with self.assertRaises(MailSendError) as context:
+                sender.send('to@example.com', '主题', '<p>正文</p>')
+        self.assertIn('证书指纹不匹配', str(context.exception))
+        self.assertEqual(len(instances), 1)
+        self.assertEqual(instances[0].login_calls, [])
+        self.assertGreaterEqual(instances[0].close_count, 1)
+
+    def test_explicitly_disabled_verification_uses_non_verifying_context(self):
+        factory, instances = make_factory({})
+        settings = replace(self.ssl_settings, ssl_verify=False, ssl_fingerprint='')
+        with mock.patch.object(smtplib, 'SMTP_SSL', side_effect=factory):
+            sender = MailSender(settings, sleep=lambda _: None)
+            sender.send('to@example.com', '主题', '<p>正文</p>')
+            sender.close()
+        self.assertEqual(instances[0].context.verify_mode, ssl.CERT_NONE)
+        self.assertFalse(instances[0].context.check_hostname)
 
 
 if __name__ == '__main__':

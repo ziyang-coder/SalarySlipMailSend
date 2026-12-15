@@ -4,6 +4,8 @@
 # Created:2021-09-09
 # Description:邮件发送（SSL/STARTTLS、超时、安全重试、连接复用）
 # ------------------------------------------------------------------
+import hashlib
+import hmac
 import smtplib
 import ssl
 import time
@@ -22,6 +24,13 @@ VALID_SECURITY = tuple(DEFAULT_PORTS)
 CONNECT_ATTEMPTS = 3
 SEND_RETRIES = 2
 RETRY_BACKOFF_SECONDS = 1.0
+
+# mail.pde.com.cn 当前使用一张自签名且已过期的证书。仅在旧配置既没有
+# mail_ssl_verify 也没有 mail_ssl_fingerprint 时，自动使用这个已知指纹，
+# 以便旧配置升级后仍能安全连接；服务器证书更新后应移除此回退。
+BUILTIN_CERT_FINGERPRINTS = {
+    'mail.pde.com.cn': '3c34740b205540fb15eeb961dc1416d9184ec8717a0896690b61f206e438df74',
+}
 
 
 class MailConfigError(ValueError):
@@ -47,6 +56,19 @@ class MailSettings:
     sender: str = ''
     sender_name: str = ''
     timeout: float = 30.0
+    ssl_verify: bool = True
+    ssl_fingerprint: str = ''
+    test_recipient: str = ''
+
+    @property
+    def tls_description(self):
+        if self.security == 'plain':
+            return '不加密（plain，不安全）'
+        if self.ssl_fingerprint:
+            return 'TLS 证书指纹固定'
+        if self.ssl_verify:
+            return 'TLS 校验证书和主机名'
+        return 'TLS 不校验证书（不安全）'
 
 
 def _to_text(value):
@@ -106,6 +128,30 @@ def load_settings(config_filename=None):
     sender = option('mail_sender')
     sender_name = option('mail_sender_name')
 
+    def parse_bool(name, text, default):
+        normalized = (text or '').strip().lower()
+        if not normalized:
+            return default
+        if normalized in ('1', 'true', 'yes', 'on'):
+            return True
+        if normalized in ('0', 'false', 'no', 'off'):
+            return False
+        raise config_error(f"{name} 只能是 true 或 false：{text!r}。")
+
+    verify_was_set = cf.has_option('send', 'mail_ssl_verify')
+    fingerprint_was_set = cf.has_option('send', 'mail_ssl_fingerprint')
+    ssl_verify = parse_bool('mail_ssl_verify', option('mail_ssl_verify', ''), True)
+    fingerprint_text = option('mail_ssl_fingerprint', '')
+    if not fingerprint_text and not verify_was_set and not fingerprint_was_set:
+        fingerprint_text = BUILTIN_CERT_FINGERPRINTS.get(host, '')
+    if fingerprint_text:
+        normalized_fp = ''.join(fingerprint_text.lower().replace(':', '').replace('-', '').split())
+        if len(normalized_fp) != 64 or any(ch not in '0123456789abcdef' for ch in normalized_fp):
+            raise config_error("mail_ssl_fingerprint 必须是 64 位十六进制 SHA-256 指纹。")
+        fingerprint_text = normalized_fp
+
+    test_recipient = option('test_recipient', '') or user
+
     missing = []
     if not host:
         missing.append('mail_host')
@@ -123,10 +169,15 @@ def load_settings(config_filename=None):
             hint = ("\n提示：mail_sender 应填写邮箱地址；像姓名/部门这样的显示名称请填写到 "
                     "mail_sender_name，而不是 mail_sender。")
         raise config_error(f"mail_sender 不是有效的邮箱地址：{sender!r}。{hint}")
+    if (test_recipient.count('@') != 1 or any(ch.isspace() for ch in test_recipient)
+            or '@' in (test_recipient[0], test_recipient[-1])):
+        raise config_error(f"test_recipient 不是有效的邮箱地址：{test_recipient!r}")
 
     return MailSettings(
         host=host, port=port, security=security, user=user,
         password=password, sender=sender, sender_name=sender_name, timeout=timeout,
+        ssl_verify=ssl_verify, ssl_fingerprint=fingerprint_text,
+        test_recipient=test_recipient,
     )
 
 
@@ -160,15 +211,30 @@ class MailSender:
     def _open_connection(self):
         settings = self.settings
         context = ssl.create_default_context()
+        if settings.security != 'plain' and (settings.ssl_fingerprint or not settings.ssl_verify):
+            # 指纹固定模式或明确关闭校验时，Python 不按 CA/有效期/hostname 校验，
+            # 指纹固定模式会在握手后严格比对证书 SHA-256。
+            context.check_hostname = False
+            context.verify_mode = ssl.CERT_NONE
         if settings.security == 'ssl':
-            return smtplib.SMTP_SSL(settings.host, settings.port,
+            smtp = smtplib.SMTP_SSL(settings.host, settings.port,
                                     timeout=settings.timeout, context=context)
+            try:
+                self._verify_pinned_certificate(smtp)
+            except Exception:
+                try:
+                    smtp.close()
+                except Exception:
+                    pass
+                raise
+            return smtp
         smtp = smtplib.SMTP(settings.host, settings.port, timeout=settings.timeout)
         if settings.security == 'starttls':
             try:
                 smtp.ehlo()
                 smtp.starttls(context=context)
                 smtp.ehlo()
+                self._verify_pinned_certificate(smtp)
             except Exception:
                 try:
                     smtp.close()
@@ -176,6 +242,23 @@ class MailSender:
                     pass
                 raise
         return smtp
+
+    def _verify_pinned_certificate(self, smtp):
+        expected = self.settings.ssl_fingerprint
+        if not expected:
+            return
+        sock = getattr(smtp, 'sock', None)
+        try:
+            der = sock.getpeercert(binary_form=True) if sock is not None else None
+        except Exception:
+            der = None
+        actual = hashlib.sha256(der or b'').hexdigest()
+        if not hmac.compare_digest(actual, expected):
+            raise ssl.SSLCertVerificationError(
+                "服务器证书指纹不匹配。期望 mail_ssl_fingerprint=" + expected +
+                "，实际证书 SHA-256=" + actual +
+                "。如果服务器证书已更新，请更新或清空 mail_ssl_fingerprint。"
+            )
 
     def _connect_once(self):
         smtp = self._open_connection()

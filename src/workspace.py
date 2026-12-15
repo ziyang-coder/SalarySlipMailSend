@@ -19,6 +19,11 @@ mail_security = ssl
 mail_port = 465
 # 网络超时（秒）
 mail_timeout = 30
+# 是否校验证书链和主机名（默认 true）。仅受信任内网且确需兼容旧设备时才设为 false。
+mail_ssl_verify = true
+# 服务器证书 SHA-256 指纹（可选）。填写后按指纹固定校验；适用于无法通过 CA
+# 校验的自签名内网证书。管理员更新证书后请更新或清空此项。
+mail_ssl_fingerprint = 3c34740b205540fb15eeb961dc1416d9184ec8717a0896690b61f206e438df74
 # 发件邮箱账号
 mail_user = zhulj@pde.com.cn
 # 邮箱授权码/密码（仅保存在本机配置文件中，请勿泄露）
@@ -27,6 +32,8 @@ mail_pass =
 mail_sender = gongzitiao@pde.com.cn
 # 发件人显示名称（可选）
 mail_sender_name =
+# “测试发送”的唯一收件人；测试发送只会发送 1 封邮件到此地址
+test_recipient = zhulj@pde.com.cn
 # 默认签名一、签名二（纯文本，会按原样显示，不解析 HTML）
 sign1 =
 sign2 =

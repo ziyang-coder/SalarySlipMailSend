@@ -77,6 +77,7 @@ class GuiSmokeTests(unittest.TestCase):
         indexes = self._menu_command_indexes()
         self.assertIn('打开配置文件', indexes)
         self.assertIn('打开日志目录', indexes)
+        self.assertIn('测试发送（仅 1 封至测试邮箱）', indexes)
 
         with mock.patch.object(main_form, 'init_file') as init_file, \
                 mock.patch.object(main_form, 'open_local_path') as opener:
@@ -236,6 +237,44 @@ class GuiSmokeTests(unittest.TestCase):
         self.assertEqual(str(self.app.send_button.cget('state')), 'normal')
         self.assertEqual(self.app.send_button.cget('text'), '发送中...')
         self.app._sending = False
+
+    def test_test_send_only_sends_one_mail_to_test_recipient(self):
+        self.app.entry_excel.insert(0, self.xlsx)
+        entries = main_form.load_payroll(self.xlsx)
+        self.assertGreater(len(entries), 1)
+        self.assertNotEqual(entries[0].recipient, 'zhulj@pde.com.cn')
+        fake_settings = SimpleNamespace(
+            sender='sender@example.com',
+            test_recipient='zhulj@pde.com.cn',
+            tls_description='TLS 证书指纹固定',
+        )
+        fake_thread = mock.Mock()
+        with mock.patch.object(main_form, 'load_payroll', return_value=entries), \
+                mock.patch.object(main_form, 'load_settings', return_value=fake_settings), \
+                mock.patch.object(main_form.messagebox, 'askyesno', return_value=True) as ask, \
+                mock.patch.object(main_form.threading, 'Thread', return_value=fake_thread) as thread_class, \
+                mock.patch.object(self.app, 'after') as after:
+            self.app.send_test_mail()
+
+        self.assertEqual(self.app.test_button.cget('text'), '测试发送')
+        thread_class.assert_called_once()
+        sent_entries, subject_head, sign1, sign2, settings_arg = thread_class.call_args.kwargs['args']
+        self.assertEqual(len(sent_entries), 1)
+        self.assertEqual(sent_entries[0].recipient, 'zhulj@pde.com.cn')
+        self.assertTrue(subject_head.startswith('【测试】'))
+        self.assertIs(settings_arg, fake_settings)
+        fake_thread.start.assert_called_once()
+        after.assert_called_once()
+        self.assertTrue(self.app._sending)
+        self.assertTrue(self.app._is_test_batch)
+        self.assertEqual(self.app._batch_total, 1)
+
+        confirm = ask.call_args.args[1]
+        self.assertIn('只会发送 1 封邮件到：zhulj@pde.com.cn', confirm)
+        self.assertIn('不会发送给工资表中的任何其他收件人', confirm)
+        self.assertIn('TLS 证书指纹固定', confirm)
+        self.app._sending = False
+        self.app._is_test_batch = False
 
     def test_progress_is_visible_while_background_worker_is_still_running(self):
         release = threading.Event()

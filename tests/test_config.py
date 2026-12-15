@@ -25,6 +25,9 @@ class WorkspaceTests(unittest.TestCase):
                 for expected in (
                     '[send]', 'mail_host = mail.pde.com.cn', 'mail_security = ssl',
                     'mail_port = 465', 'mail_user = zhulj@pde.com.cn',
+                    'mail_ssl_verify = true',
+                    'mail_ssl_fingerprint = 3c34740b205540fb15eeb961dc1416d9184ec8717a0896690b61f206e438df74',
+                    'test_recipient = zhulj@pde.com.cn',
                     'mail_pass =', 'mail_sender = gongzitiao@pde.com.cn',
                     'sign1 =', 'sign2 =',
                 ):
